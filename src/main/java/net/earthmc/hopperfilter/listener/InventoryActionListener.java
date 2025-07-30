@@ -1,69 +1,181 @@
 package net.earthmc.hopperfilter.listener;
 
+import net.earthmc.hopperfilter.HopperFilter;
 import net.earthmc.hopperfilter.util.ContainerUtil;
 import net.earthmc.hopperfilter.util.PatternUtil;
 import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.apache.commons.lang3.tuple.Pair;
 import org.bukkit.*;
-import org.bukkit.block.Block;
-import org.bukkit.block.BlockFace;
-import org.bukkit.block.Hopper;
+import org.bukkit.block.*;
+import org.bukkit.block.data.BlockData;
 import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Player;
 import org.bukkit.entity.minecart.HopperMinecart;
 import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
 import org.bukkit.event.inventory.InventoryMoveItemEvent;
 import org.bukkit.event.inventory.InventoryPickupItemEvent;
 import org.bukkit.event.inventory.InventoryType;
-import org.bukkit.inventory.Inventory;
-import org.bukkit.inventory.InventoryHolder;
-import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.*;
 import org.bukkit.inventory.meta.EnchantmentStorageMeta;
 import org.bukkit.inventory.meta.PotionMeta;
 import org.bukkit.potion.PotionEffect;
 import org.bukkit.potion.PotionEffectType;
 import org.bukkit.potion.PotionType;
 
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.regex.PatternSyntaxException;
 
 public class InventoryActionListener implements Listener {
 
-    @EventHandler
+    private final HopperFilter plugin;
+
+    public InventoryActionListener(HopperFilter plugin) {
+        super();
+        this.plugin = plugin;
+    }
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onInventoryMoveItem(final InventoryMoveItemEvent event) {
-        final Inventory destination = event.getDestination();
-        if (!destination.getType().equals(InventoryType.HOPPER)) return;
+        InventoryHolder sourceHolder = event.getSource().getHolder(false);
+        InventoryHolder destHolder = event.getDestination().getHolder(false);
 
-        final ItemStack item = event.getItem();
-        final InventoryHolder holder = destination.getHolder(false);
+        if (!isHopperOrMinecart(sourceHolder) && !isHopperOrMinecart(destHolder)) return;
+        //excluded crafter
+        if (sourceHolder instanceof Crafter || destHolder instanceof Crafter) return;
 
-        String hopperName;
-        if (holder instanceof final Hopper hopper) {
-            hopperName = PatternUtil.serialiseComponent(hopper.customName());
-        } else if (holder instanceof final HopperMinecart hopperMinecart) {
-            hopperName = PatternUtil.serialiseComponent(hopperMinecart.customName());
-        } else {
-            return;
+        if (isFurnace(sourceHolder)) {
+            String hopperName = getFilterName(event.getDestination().getHolder(false));
+            if (hopperName != null && !canItemPassHopper(hopperName, event.getItem())) {
+                event.setCancelled(true); // deny pulling this item
+            }
+            return; // let vanilla handle transfer rate
         }
-
-        if (!canItemPassHopper(hopperName, item)) {
-            event.setCancelled(true);
-            return;
-        }
-
-        // Checks below only matter for hopper blocks
-        if (!(holder instanceof Hopper hopper)) return;
-
-        // If there was a filter on this hopper we don't need to check for a more suitable hopper since this one is specifically filtering for this item
-        if (hopperName != null) return;
-
-        final Inventory source = event.getSource();
-
-        // If the item can pass, but there is a more suitable hopper with a filter we do this
-        if (shouldCancelDueToMoreSuitableHopper(source, hopper, item)) event.setCancelled(true);
+        event.setCancelled(true); // cancel default behavior
+        Bukkit.getScheduler().runTaskLater(plugin, () -> moveItem(event), 1L);
     }
 
-    @EventHandler
+    private String getFilterName(InventoryHolder holder) {
+        if (holder instanceof Hopper h && h.customName() != null)
+            return PatternUtil.serialiseComponent(h.customName());
+        if (holder instanceof HopperMinecart h && h.customName() != null)
+            return PatternUtil.serialiseComponent(h.customName());
+        return null;
+    }
+
+    private boolean isFurnace(InventoryHolder holder) {
+        return holder instanceof Furnace
+                || holder instanceof BlastFurnace
+                || holder instanceof Smoker;
+    }
+
+    private void moveItem(InventoryMoveItemEvent event) {
+        final Inventory source = event.getSource();
+        final Inventory destination = event.getDestination();
+
+        final InventoryHolder sourceHolder = source.getHolder(false);
+        final InventoryHolder destHolder = destination.getHolder(false);
+
+        boolean isDefaultHopper = false;
+        String filterName = null;
+
+        if (isHopperWithFilter(sourceHolder)) {
+            filterName = getCustomName(sourceHolder);
+        } else if (isHopperWithFilter(destHolder)) {
+            filterName = getCustomName(destHolder);
+        } else {
+            isDefaultHopper = true;
+        }
+
+        for (int i = 0; i < source.getSize(); i++) {
+            ItemStack stack = source.getItem(i);
+            if (stack == null || stack.getType().isAir()) continue;
+
+            if (!canItemPassHopper(filterName, stack) && !isDefaultHopper) continue;
+
+            int maxToMove = Math.min(plugin.getItemsPerTransfer(), stack.getAmount());
+            ItemStack toMove = stack.clone();
+            toMove.setAmount(maxToMove);
+
+            int moved = 0;
+
+            if (destination instanceof FurnaceInventory furnaceInv) {
+                Block sourceBlock = getBlockFromHolder(sourceHolder);
+                Block destBlock = getBlockFromHolder(destHolder);
+                if (sourceBlock == null || destBlock == null) return;
+
+                BlockFace direction = destBlock.getFace(sourceBlock);
+                if (direction == null) direction = BlockFace.UP; // fallback: assume from below
+
+                int slot = switch (direction) {
+                    case UP -> 0;     // from above = input
+                    case DOWN -> 2;   // from below = output (disallowed)
+                    default -> 1;     // from side = fuel
+                };
+
+                if (slot == 2) return;
+                if (slot == 0 && !hasFurnaceRecipe(toMove)) return;
+                if (slot == 1 && !toMove.getType().isFuel()) return;
+
+                ItemStack current = furnaceInv.getItem(slot);
+                if (current == null || current.getType().isAir()) {
+                    furnaceInv.setItem(slot, toMove);
+                    moved = toMove.getAmount();
+                } else if (current.isSimilar(toMove) && current.getAmount() < current.getMaxStackSize()) {
+                    int insertable = Math.min(toMove.getAmount(), current.getMaxStackSize() - current.getAmount());
+                    current.setAmount(current.getAmount() + insertable);
+                    furnaceInv.setItem(slot, current);
+                    moved = insertable;
+                }
+
+            } else {
+                Map<Integer, ItemStack> leftovers = destination.addItem(toMove);
+                moved = toMove.getAmount() - leftovers.values().stream().mapToInt(ItemStack::getAmount).sum();
+            }
+
+            if (moved > 0) {
+                stack.setAmount(stack.getAmount() - moved);
+                source.setItem(i, stack.getAmount() > 0 ? stack : null);
+            }
+
+            break;
+        }
+    }
+
+
+
+
+    private boolean isHopperOrMinecart(InventoryHolder holder) {
+        return holder instanceof Hopper
+                || holder instanceof HopperMinecart
+                || holder instanceof org.bukkit.entity.minecart.StorageMinecart;
+    }
+
+    private Block getBlockFromHolder(InventoryHolder holder) {
+        if (holder instanceof BlockState state) return state.getBlock();
+        return null;
+    }
+
+    private boolean hasFurnaceRecipe(ItemStack item) {
+        return Bukkit.getRecipesFor(item).stream()
+                .anyMatch(r -> r instanceof FurnaceRecipe);
+    }
+
+    private boolean isHopperWithFilter(InventoryHolder holder) {
+        if (holder instanceof Hopper h) return h.customName() != null;
+        if (holder instanceof HopperMinecart h) return h.customName() != null;
+        return false;
+    }
+
+    private String getCustomName(InventoryHolder holder) {
+        if (holder instanceof Hopper h) return PatternUtil.serialiseComponent(h.customName());
+        if (holder instanceof HopperMinecart h) return PatternUtil.serialiseComponent(h.customName());
+        return null;
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onInventoryPickupItem(final InventoryPickupItemEvent event) {
         final Inventory inventory = event.getInventory();
         if (!inventory.getType().equals(InventoryType.HOPPER)) return;
@@ -125,6 +237,9 @@ public class InventoryActionListener implements Listener {
     private boolean canItemPassHopper(final String hopperName, final ItemStack item) {
         if (hopperName == null) return true;
 
+        if (hopperName.startsWith("r:")) {
+            return filterByRegex(hopperName, item);
+        }
         nextCondition: for (final String condition : hopperName.split(",")) {
             nextAnd: for (final String andString : condition.split("&")) {
                 for (final String orString : andString.split("\\|")) {
@@ -139,36 +254,49 @@ public class InventoryActionListener implements Listener {
         return false;
     }
 
+    /** Add Regex Support by Kiko (https://github.com/Kiko-Dev-Tech)
+     *
+     * @param pattern
+     * @param item
+     * @return
+     */
+    private boolean filterByRegex(final String pattern, final ItemStack item) {
+        final String itemName = item.getType().getKey().getKey();
+        if (pattern.isEmpty() || pattern.equals(itemName)) return true;
+        final String regex = pattern.substring(2);
+        try {
+            return itemName.matches(regex);
+        } catch (PatternSyntaxException e) {
+            Bukkit.getLogger().warning("Invalid regex pattern in hopper filter: " + regex);
+            return false;
+        }
+    }
+
     private boolean canItemPassPattern(final String pattern, final ItemStack item) {
         final String itemName = item.getType().getKey().getKey();
-
         if (pattern.isEmpty() || pattern.equals(itemName)) return true;
 
-        final char prefix = pattern.charAt(0); // The character at the start of the pattern
-        final String string = pattern.substring(1); // Anything after the prefix
+        final char prefix = pattern.charAt(0);
+        final String string = pattern.substring(1);
         return switch (prefix) {
-            case '!' -> !canItemPassPattern(string, item); // NOT operator
-            case '*' -> itemName.contains(string); // Contains specified pattern
-            case '^' -> itemName.startsWith(string); // Starts with specified pattern
-            case '$' -> itemName.endsWith(string); // Ends with specified pattern
-            case '#' -> { // Item has specified tag
+            case '!' -> !canItemPassPattern(string, item);
+            case '*' -> itemName.contains(string);
+            case '^' -> itemName.startsWith(string);
+            case '$' -> itemName.endsWith(string);
+            case '#' -> {
                 final NamespacedKey key = NamespacedKey.fromString(string);
                 if (key == null) yield false;
-
                 Tag<Material> tag = Bukkit.getTag(Tag.REGISTRY_BLOCKS, key, Material.class);
                 if (tag == null) tag = Bukkit.getTag(Tag.REGISTRY_ITEMS, key, Material.class);
-
                 yield tag != null && tag.isTagged(item.getType());
             }
-            case '~' -> doesItemHaveSpecifiedPotionEffect(item, string); // Item has specified potion effect
-            case '+' -> doesItemHaveSpecifiedEnchantment(item, string); // Item has specified enchantment
-            case '=' -> { // Item has specified name (including renames)
+            case '~' -> doesItemHaveSpecifiedPotionEffect(item, string);
+            case '+' -> doesItemHaveSpecifiedEnchantment(item, string);
+            case '=' -> {
                 String displayName = PlainTextComponentSerializer.plainText().serialize(item.displayName())
                         .toLowerCase()
                         .replaceAll(" ", "_");
-
                 displayName = displayName.substring(1, displayName.length() - 1);
-
                 yield displayName.equals(string);
             }
             default -> false;
